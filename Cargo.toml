@@ -1,0 +1,49 @@
+[package]
+name = "richgang-kernel"
+version = "0.1.0"
+edition = "2021"
+
+# Isolated fixed copy of user-supplied code pasted 2026-10-31.
+# NOT merged into rich_gang_ai or rich_gang_os. NOT deployed.
+# No live blockchain transaction is executed by any test in this crate.
+
+[dependencies]
+tokio = { version = "1", features = ["full"] }
+tokio-util = "0.7"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["v4"] }
+chrono = "0.4"
+thiserror = "1"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = "0.3"
+# Bumped from the pasted 0.31 to the 0.32 line already available in this
+# environment; the rusqlite API used here (params, Connection) is unchanged.
+rusqlite = { version = "0.32", features = ["bundled"] }
+# Bumped from the pasted 5 to the 6 line already available here; DashMap
+# API used here is unchanged.
+dashmap = "6"
+
+# Chain + wallet (canonical LiquidityEngine, alloy version)
+alloy = { version = "0.4", features = ["full", "signer-local", "provider-http", "contract"] }
+alloy-primitives = "0.8"
+
+# FIX (issue 4): these were used by the pasted code but missing from its
+# Cargo.toml. reqwest needs the "json" feature for `.json(&req)`.
+reqwest = { version = "0.12", features = ["json"] }
+
+# FIX (issue 1, part 2): the pasted manifest used
+#   tikv-jemallocator = { version = "0.5", features = ["ctl"] }
+# but "ctl" is not a feature of tikv-jemallocator 0.5.x, so that manifest
+# fails to resolve. The correct feature for stats is "stats".
+# Separately, tikv_jemallocator's `ffi` module is private in 0.5.4, so the
+# pasted `use tikv_jemallocator::ffi::mallctl` cannot compile either.
+# The fixed allocator therefore calls mallctl through tikv-jemalloc-sys
+# directly (see src/allocator.rs).
+tikv-jemallocator = { version = "0.5", features = ["stats"] }
+tikv-jemalloc-sys = "0.5"
+
+[dev-dependencies]
+tokio-test = "0.4"
+tempfile = "3"
