@@ -13,6 +13,6 @@ pub mod task_registry;
 
 pub use allocator::live_bytes;
 pub use attestation::{StateBridgeSync, TelemetryAttestation};
-pub use liquidity::LiquidityEngine;
+pub use liquidity::{min_amount, validate_seed_params, LiquidityEngine};
 pub use memory_reclaimer::{MemoryReclaimer, ReclaimReport};
 pub use task_registry::TaskRegistry;

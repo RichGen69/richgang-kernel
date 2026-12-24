@@ -89,3 +89,33 @@ transaction was executed. No private key was used.
 - This crate was not merged into the main app or the OS tree, and
   its global jemalloc allocator applies to this crate's test binary
   only in this isolated copy.
+
+## Audit pass 2026-12-24 (RGAP)
+- `min_amount` overflowed U256 for large amounts (panic in debug, wrap
+  in release): rewritten overflow-safe (quotient/remainder split),
+  exact floor semantics kept, regression tests incl. `U256::MAX`.
+- `seed_and_lock` pre-flight extracted to pure `validate_seed_params`:
+  rejects zero owner/router/locker/token/base, token == base, zero
+  amounts, 100% slippage (zero minimum), zero lock duration — before
+  any transaction. Still NOT live-verified; no transaction was sent.
+- `TaskRegistry::prune` never dropped finished tasks (unbounded growth
+  in a long-lived registry): now drops finished handles, return value
+  still counts only aborted tasks. Added `len`/`is_empty`/`Default`.
+- `encode_attestation` health: NaN/negative/-inf encode as 0, +inf and
+  huge values saturate at `u64::MAX` (explicit, tested) instead of
+  relying on float-to-int cast behaviour.
+- `StateBridgeSync` HTTP client now has a 10s timeout so a silent RPC
+  endpoint cannot wedge the pipeline past `terminate()`; tested against
+  a local accept-and-never-reply server.
+- `MemoryReclaimer::insert` rejects `last_touched > i64::MAX`
+  (SQLite INTEGER range) explicitly; sweep cutoff no longer wraps on
+  a negative system timestamp.
+- Tests: 14 -> 21, all passing (`cargo test`).
+- Future-incompatibility warning investigated: `proc-macro-error2
+  v2.0.1` comes only via `alloy-sol-macro 0.8.26` <- `alloy 0.4.2`.
+  `cargo update -p proc-macro-error2 --dry-run` finds no compatible
+  update (0 packages); clearing it requires an alloy major upgrade,
+  which is a breaking, separately-verified change — NOT done here.
+  The warning is in a proc-macro dependency, not this crate's code.
+- `cargo clippy` / `cargo fmt`: components not installed in this
+  environment, so neither was run (unverified, not claimed).

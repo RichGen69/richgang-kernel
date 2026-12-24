@@ -81,7 +81,49 @@ sol! {
 /// Minimum accepted amount after slippage, pure and testable without RPC.
 pub fn min_amount(amount: U256, slippage_bps: u64) -> anyhow::Result<U256> {
     anyhow::ensure!(slippage_bps <= 10_000, "slippage_bps must be <= 10000");
-    Ok(amount * U256::from(10_000 - slippage_bps) / U256::from(10_000))
+    // Overflow-safe: amount * (10_000 - bps) overflows U256 for large
+    // amounts (panic in debug, wrap in release). Split into quotient and
+    // remainder over 10_000 first; q * keep <= amount, r * keep < 10^8.
+    let keep = U256::from(10_000 - slippage_bps);
+    let q = amount / U256::from(10_000);
+    let r = amount % U256::from(10_000);
+    Ok(q * keep + r * keep / U256::from(10_000))
+}
+
+/// Pure pre-flight validation for `seed_and_lock`, testable without RPC.
+/// Rejects inputs that would burn gas or defeat the lock before any
+/// transaction is sent: zero addresses, token == base, zero amounts,
+/// 100% slippage (zero minimum = no sandwich protection), zero lock.
+#[allow(clippy::too_many_arguments)]
+pub fn validate_seed_params(
+    owner: Address,
+    router: Address,
+    locker: Address,
+    token: Address,
+    base: Address,
+    token_amount: U256,
+    base_amount: U256,
+    slippage_bps: u64,
+    lock_seconds: u64,
+) -> anyhow::Result<()> {
+    for (name, addr) in [
+        ("owner", owner),
+        ("router", router),
+        ("locker", locker),
+        ("token", token),
+        ("base", base),
+    ] {
+        anyhow::ensure!(addr != Address::ZERO, "{name} must not be the zero address");
+    }
+    anyhow::ensure!(token != base, "token and base must differ");
+    anyhow::ensure!(token_amount > U256::ZERO, "token_amount must be non-zero");
+    anyhow::ensure!(base_amount > U256::ZERO, "base_amount must be non-zero");
+    anyhow::ensure!(
+        slippage_bps < 10_000,
+        "slippage_bps must be < 10000 for seeding (10000 means a zero minimum)"
+    );
+    anyhow::ensure!(lock_seconds > 0, "lock_seconds must be non-zero");
+    Ok(())
 }
 
 /// Generic over the provider type. This is itself a fix: the pasted
@@ -121,11 +163,19 @@ where
         lock_seconds: u64,
         lock_referrer: Address,
     ) -> anyhow::Result<U256> {
-        anyhow::ensure!(token_amount > U256::ZERO, "token_amount must be non-zero");
-        anyhow::ensure!(base_amount > U256::ZERO, "base_amount must be non-zero");
-        anyhow::ensure!(slippage_bps <= 10_000, "slippage_bps must be <= 10000");
+        validate_seed_params(
+            self.owner,
+            self.router,
+            self.locker,
+            token,
+            base,
+            token_amount,
+            base_amount,
+            slippage_bps,
+            lock_seconds,
+        )?;
 
-        let deadline = U256::from(chrono::Utc::now().timestamp() as u64 + 300);
+        let deadline = U256::from(u64::try_from(chrono::Utc::now().timestamp()).unwrap_or(0).saturating_add(300));
         let owner = self.owner;
 
         // 1) Approve EXACTLY what is needed, only if allowance is short.
@@ -169,7 +219,7 @@ where
 
         // 4) Lock — caller-supplied referrer, not a hardcoded zero address.
         let locker = ILPTokenLocker::new(self.locker, self.provider.clone());
-        let unlock = U256::from(chrono::Utc::now().timestamp() as u64 + lock_seconds);
+        let unlock = U256::from(u64::try_from(chrono::Utc::now().timestamp()).unwrap_or(0).saturating_add(lock_seconds));
 
         let call = locker
             .lockLPToken(pair_addr, lp_balance, unlock, lock_referrer, false, "seed".into());
@@ -197,6 +247,38 @@ mod tests {
     #[test]
     fn min_amount_rejects_slippage_over_100_percent() {
         assert!(min_amount(U256::from(10_000), 10_001).is_err());
+    }
+
+    #[test]
+    fn min_amount_does_not_overflow_on_huge_amounts() {
+        // Regression: amount * keep overflowed U256 near MAX.
+        assert_eq!(min_amount(U256::MAX, 0).unwrap(), U256::MAX);
+        assert_eq!(min_amount(U256::MAX, 10_000).unwrap(), U256::ZERO);
+        let half = min_amount(U256::MAX, 5_000).unwrap();
+        assert!(half > U256::MAX / U256::from(3) && half < U256::MAX / U256::from(2) + U256::from(10_000));
+        // Odd amounts keep exact floor semantics.
+        assert_eq!(min_amount(U256::from(10_001), 1).unwrap(), U256::from(9_999));
+    }
+
+    #[test]
+    fn validate_seed_params_rejects_dangerous_inputs() {
+        let a = Address::from([1u8; 20]);
+        let b = Address::from([2u8; 20]);
+        let c = Address::from([3u8; 20]);
+        let d = Address::from([4u8; 20]);
+        let e = Address::from([5u8; 20]);
+        let ok = |slip, lock| {
+            validate_seed_params(a, b, c, d, e, U256::from(1), U256::from(1), slip, lock)
+        };
+        assert!(ok(100, 86_400).is_ok());
+        assert!(ok(10_000, 86_400).is_err(), "100% slippage = zero minimum");
+        assert!(ok(100, 0).is_err(), "zero lock defeats the locker");
+        assert!(validate_seed_params(
+            Address::ZERO, b, c, d, e, U256::from(1), U256::from(1), 100, 1
+        )
+        .is_err());
+        assert!(validate_seed_params(a, b, c, d, d, U256::from(1), U256::from(1), 100, 1).is_err());
+        assert!(validate_seed_params(a, b, c, d, e, U256::ZERO, U256::from(1), 100, 1).is_err());
     }
 
     #[test]

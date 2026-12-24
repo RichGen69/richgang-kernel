@@ -7,6 +7,12 @@ pub struct TaskRegistry {
     tasks: DashMap<Uuid, (JoinHandle<()>, Instant, Duration)>,
 }
 
+impl Default for TaskRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl TaskRegistry {
     pub fn new() -> Self {
         Self {
@@ -23,25 +29,42 @@ impl TaskRegistry {
         self.tasks.insert(id, (handle, Instant::now(), ttl));
     }
 
-    /// Abort any task that is past TTL and still not finished.
+    /// Abort any task that is past TTL and still not finished, and drop
+    /// handles of tasks that already finished (otherwise finished entries
+    /// accumulate forever in a long-lived registry).
     /// Returns the number of tasks actually aborted — a real number.
     pub fn prune(&self) -> usize {
         let mut aborted = 0;
         let now = Instant::now();
-        let expired: Vec<Uuid> = self
+        let removable: Vec<Uuid> = self
             .tasks
             .iter()
-            .filter(|e| now.saturating_duration_since(e.value().1) > e.value().2 && !e.value().0.is_finished())
+            .filter(|e| {
+                e.value().0.is_finished()
+                    || now.saturating_duration_since(e.value().1) > e.value().2
+            })
             .map(|e| *e.key())
             .collect();
 
-        for id in expired {
+        for id in removable {
             if let Some((_, (handle, _, _))) = self.tasks.remove(&id) {
-                handle.abort();
-                aborted += 1;
+                if !handle.is_finished() {
+                    handle.abort();
+                    aborted += 1;
+                }
             }
         }
         aborted
+    }
+
+    /// Total tracked entries, finished or not. After `prune()` this is
+    /// the count of still-running, in-TTL tasks.
+    pub fn len(&self) -> usize {
+        self.tasks.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.tasks.is_empty()
     }
 
     pub fn alive(&self) -> usize {
@@ -62,6 +85,18 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(reg.prune(), 1, "expired task not aborted");
         assert_eq!(reg.alive(), 0);
+    }
+
+    #[tokio::test]
+    async fn prune_drops_finished_tasks_so_registry_does_not_grow_forever() {
+        let reg = TaskRegistry::new();
+        for _ in 0..200 {
+            reg.spawn(Duration::from_secs(30), async {});
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(reg.prune(), 0, "finished tasks are dropped, not aborted");
+        assert_eq!(reg.len(), 0);
+        assert!(reg.is_empty());
     }
 
     #[tokio::test]

@@ -47,6 +47,11 @@ impl MemoryReclaimer {
     /// Insert a row. Used by callers and by tests; returns an error on a
     /// poisoned mutex instead of panicking.
     pub fn insert(&self, payload: &[u8], last_touched: u64) -> rusqlite::Result<()> {
+        // SQLite INTEGER is i64; reject out-of-range timestamps explicitly
+        // instead of depending on driver conversion behaviour.
+        if last_touched > i64::MAX as u64 {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
         let conn = self.db.lock().map_err(|_| poisoned())?;
         conn.execute(
             "INSERT INTO memory (payload, last_touched) VALUES (?1, ?2)",
@@ -58,7 +63,8 @@ impl MemoryReclaimer {
     /// Deletes rows older than `default_ttl`. This is the actual reclamation.
     pub fn sweep(&self) -> rusqlite::Result<ReclaimReport> {
         let conn = self.db.lock().map_err(|_| poisoned())?;
-        let cutoff = (chrono::Utc::now().timestamp() as u64)
+        let cutoff = u64::try_from(chrono::Utc::now().timestamp())
+            .unwrap_or(0)
             .saturating_sub(self.default_ttl.as_secs());
 
         let scanned: usize = conn.query_row(
@@ -102,6 +108,30 @@ mod tests {
         let r = rec.sweep().unwrap();
         assert_eq!(r.rows_deleted, 0);
         assert_eq!(r.rows_scanned, 0);
+    }
+
+    #[test]
+    fn insert_rejects_timestamp_beyond_sqlite_i64() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mem.db");
+        let rec = MemoryReclaimer::new(path.to_str().unwrap(), Duration::from_secs(1)).unwrap();
+        assert!(rec.insert(b"x", u64::MAX).is_err());
+        assert!(rec.insert(b"x", i64::MAX as u64).is_ok());
+        // Far-future row is kept, not swept.
+        assert_eq!(rec.sweep().unwrap().rows_deleted, 0);
+    }
+
+    #[test]
+    fn sweep_handles_many_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mem.db");
+        let rec = MemoryReclaimer::new(path.to_str().unwrap(), Duration::from_secs(1)).unwrap();
+        for _ in 0..1000 {
+            rec.insert(b"old", 0).unwrap();
+        }
+        let r = rec.sweep().unwrap();
+        assert_eq!(r.rows_deleted, 1000);
+        assert_eq!(rec.sweep().unwrap().rows_deleted, 0);
     }
 
     #[test]

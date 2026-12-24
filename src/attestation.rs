@@ -67,7 +67,17 @@ fn u256_word(value: U256) -> [u8; 32] {
 /// argument encoding, not full calldata with a function selector.
 pub fn encode_attestation(att: &TelemetryAttestation) -> String {
     let node_hash = keccak256(att.node_id.as_bytes());
-    let health = (att.health_index * 100.0) as u64;
+    // Adversarial health values must encode deterministically, never via
+    // float-to-int cast surprises: NaN / negative / -inf -> 0, +inf and
+    // huge values saturate at u64::MAX.
+    let scaled = att.health_index * 100.0;
+    let health: u64 = if scaled.is_nan() || scaled <= 0.0 {
+        0
+    } else if scaled >= u64::MAX as f64 {
+        u64::MAX
+    } else {
+        scaled as u64
+    };
 
     let mut out = Vec::with_capacity(128);
     out.extend_from_slice(node_hash.as_slice());
@@ -95,7 +105,12 @@ impl StateBridgeSync {
         Self {
             rpc_endpoint: rpc_endpoint.into(),
             contract_address: contract_address.into(),
-            client: reqwest::Client::new(),
+            // Bounded timeout: an unresponsive endpoint must not wedge
+            // the pipeline (and ignore terminate()) forever.
+            client: reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(10))
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new()),
             cancel: CancellationToken::new(),
         }
     }
@@ -243,6 +258,48 @@ mod tests {
         assert_eq!(&encoded[130..194], format!("{:064x}", 150));
         // Word 4: timestamp.
         assert_eq!(&encoded[194..258], format!("{:064x}", 1_700_000_000u64));
+    }
+
+    #[test]
+    fn encode_attestation_sanitizes_adversarial_health() {
+        let word3 = |h: f64| {
+            let att = TelemetryAttestation {
+                node_id: "n".into(),
+                generation: 1,
+                health_index: h,
+                timestamp: 0,
+            };
+            encode_attestation(&att)[130..194].to_string()
+        };
+        assert_eq!(word3(f64::NAN), format!("{:064x}", 0));
+        assert_eq!(word3(-5.0), format!("{:064x}", 0));
+        assert_eq!(word3(f64::NEG_INFINITY), format!("{:064x}", 0));
+        assert_eq!(word3(f64::INFINITY), format!("{:064x}", u64::MAX));
+        assert_eq!(word3(0.0), format!("{:064x}", 0));
+    }
+
+    #[tokio::test]
+    async fn dispatch_preview_times_out_on_silent_endpoint() {
+        // Server that accepts and never replies: preview must error via
+        // client timeout, not hang the pipeline forever.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (_sock, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+        });
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_millis(300))
+            .build()
+            .unwrap();
+        let att = TelemetryAttestation::now("n", 1, 1.0);
+        let res = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            dispatch_preview(&client, &format!("http://{addr}"), "0x0", &att),
+        )
+        .await
+        .expect("dispatch_preview hung past its client timeout");
+        assert!(res.is_err());
     }
 
     #[test]
