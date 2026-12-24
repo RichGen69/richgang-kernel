@@ -119,3 +119,92 @@ transaction was executed. No private key was used.
   The warning is in a proc-macro dependency, not this crate's code.
 - `cargo clippy` / `cargo fmt`: components not installed in this
   environment, so neither was run (unverified, not claimed).
+
+## Audit pass round 2 — 2026-12-24 (RGAP third deep sweep)
+
+Tests: 21 -> 32 default features (31 with --no-default-features).
+Still NOT live-verified: no RPC, signer, funds, or transaction.
+
+### Liquidity (fund-safety)
+- `seed_and_lock` locked the owner's ENTIRE LP balance, including
+  LP held before the call. Now locks only the delta minted by this
+  call (pre/post balance, checked subtraction, refuses if the
+  balance did not increase). Return value is the minted delta.
+- Receipt status was never checked: `get_receipt()` returns
+  receipts for reverted transactions, so a reverted approve /
+  addLiquidity / lock would have been reported as success. Every
+  receipt now must have `status() == true`.
+- USDT-style tokens revert on approve(non-zero) over a non-zero
+  allowance: `approval_plan` resets to zero first (pure, tested).
+- Balance pre-flight before approvals (no gas burned approving
+  amounts the owner does not hold); zero factory address rejected.
+- Clock failure mapped to timestamp 0 (deadline in the past, after
+  approvals paid for) and unlock saturating to u64::MAX are gone:
+  `checked_deadline` / `checked_unlock` error explicitly, validated
+  before any transaction.
+- Validation: all five role addresses must be distinct; slippage
+  minimum flooring to zero (tiny amount, high bps) rejected.
+
+### Attestation pipeline
+- Response body was buffered unbounded (`resp.json()`): now capped
+  at 1 MiB streamed. A 200 with no `result`, an RPC error object,
+  or a mismatched id is a failure, not a success.
+- Endpoint/contract validated before I/O: http/https only, host
+  required, no embedded credentials, contract must be 0x+40 hex.
+- reqwest errors embed the request URL (RPC keys live in URLs) and
+  were logged: errors now go through `without_url()`.
+- `terminate()` waited out an in-flight preview's 10s timeout; it
+  now cancels mid-preview (tested against a silent endpoint).
+- Per-request timeout, so the client-builder fallback can no
+  longer silently drop the only timeout.
+
+### TaskRegistry
+- Dropping the registry detached tasks (JoinHandle drop does not
+  stop them); Drop now aborts. `bounded(max)` capacity +
+  `try_spawn` (NoRuntime / Full errors instead of panic/growth);
+  opportunistic prune every 256 spawns so finished handles do not
+  accumulate between manual prunes. `spawn` now returns bool.
+
+### MemoryReclaimer
+- Empty path silently opened a temporary DB (data loss on typo):
+  rejected. Busy timeout 5s, WAL, incremental auto-vacuum.
+- Far-future `last_touched` rows were immortal (sweep cutoff never
+  reaches them): rejected beyond a 1-day skew allowance. Payload
+  capped at 4 MiB. Sweep count+delete in one transaction.
+
+### Allocator
+- `live_bytes` read cached jemalloc stats without advancing the
+  epoch (stale values): epoch mallctl now forces a refresh.
+- Global jemalloc is feature-gated (`jemalloc-global`, default
+  on); `--no-default-features` links without it and `live_bytes`
+  returns `NotEnabled`, never a fake number.
+
+### Dependencies (cargo-audit not installed; OSV queried directly
+against Cargo.lock, 455 packages)
+Round-1 lockfile advisories: chrono unmaintained
+(RUSTSEC-2026-0543), crypto-bigint timing (2026-0387, fixed
+0.7.6), derivative unmaintained (2024-0388), libsqlite3-sys
+(2026-0459, fixed 0.39.0), lru (2026-0002 fixed 0.16.3;
+2026-0253 fixed 0.18.2), paste unmaintained (2024-0436),
+proc-macro-error2 unmaintained + future-incompat (2026-0173),
+serde_json (2026-0649/0650/0659, fixed 1.0.157), url
+(2026-0592, fixed 2.5.9).
+Cured this round: chrono direct dependency REMOVED (std
+SystemTime covers every use); alloy 0.4.2 -> 1.8.3 +
+alloy-primitives 1, "full" feature dropped (call() returns values
+directly; `._0` unwraps removed), clearing
+proc-macro-error2/future-incompat; rusqlite 0.32 -> 0.44
+(libsqlite3-sys 0.41, explicit i64 binds); thiserror 1 -> 2;
+serde_json 1.0.157 / url 2.5.9 (fixed versions). OSV flagged
+packages: 9 -> 5.
+Remaining, exact (OSV re-query of final lock, 482 entries):
+compiled in default tree: crypto-bigint 0.5.5 (via
+elliptic-curve signer stack), lru 0.16.4 (2026-0253 needs
+0.18.2, via alloy-provider), paste 1.0.15 unmaintained (via
+syn-solidity). Lockfile-only (optional/other-platform graph,
+absent from `cargo tree` default build): chrono 0.4.45 (optional
+dep of serde_with), derivative 2.2.0.
+Next step: alloy 2.x evaluation (latest 2.9.1 at audit time) —
+not done here because the chain path is compile-only/unverified
+and a second breaking jump needs its own verified pass; do not
+call seed_and_lock live on the strength of unit tests either way.

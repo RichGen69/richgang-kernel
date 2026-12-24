@@ -93,6 +93,13 @@ pub fn encode_attestation(att: &TelemetryAttestation) -> String {
     s
 }
 
+/// Hard bound on one preview round-trip.
+pub const PREVIEW_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(10);
+/// Hard bound on an RPC response body. eth_call results are small;
+/// an endpoint streaming more than this is broken or hostile.
+pub const MAX_RPC_RESPONSE_BYTES: usize = 1_048_576;
+
 pub struct StateBridgeSync {
     rpc_endpoint: String,
     contract_address: String,
@@ -107,8 +114,12 @@ impl StateBridgeSync {
             contract_address: contract_address.into(),
             // Bounded timeout: an unresponsive endpoint must not wedge
             // the pipeline (and ignore terminate()) forever.
+            // Per-request timeout is set in dispatch_preview, so
+            // even this fallback client (builder failure, e.g. TLS
+            // init) cannot wedge the pipeline unboundedly — the
+            // old code silently lost its only timeout here.
             client: reqwest::Client::builder()
-                .timeout(std::time::Duration::from_secs(10))
+                .timeout(PREVIEW_TIMEOUT)
                 .build()
                 .unwrap_or_else(|_| reqwest::Client::new()),
             cancel: CancellationToken::new(),
@@ -126,7 +137,7 @@ impl StateBridgeSync {
         let cancel = self.cancel.clone();
 
         tokio::spawn(async move {
-            loop {
+            'outer: loop {
                 tokio::select! {
                     biased;
                     _ = cancel.cancelled() => {
@@ -136,8 +147,19 @@ impl StateBridgeSync {
                     }
                     msg = rx.recv() => match msg {
                         Some(att) => {
-                            if let Err(e) = dispatch_preview(&client, &endpoint, &contract, &att).await {
-                                tracing::error!(?e, "[BRIDGE] preview failed");
+                            // terminate() must interrupt an in-flight
+                            // preview too, not wait out its timeout.
+                            tokio::select! {
+                                biased;
+                                _ = cancel.cancelled() => {
+                                    tracing::info!("[BRIDGE] cancelled mid-preview");
+                                    break 'outer;
+                                }
+                                res = dispatch_preview(&client, &endpoint, &contract, &att, PREVIEW_TIMEOUT) => {
+                                    if let Err(e) = res {
+                                        tracing::error!(%e, "[BRIDGE] preview failed");
+                                    }
+                                }
                             }
                         }
                         None => break,   // sender dropped => exit cleanly, no spin
@@ -158,12 +180,40 @@ impl StateBridgeSync {
 /// This performs `eth_call` only. It does NOT write to the chain, does NOT
 /// submit a transaction, and must not be logged or reported as dispatched
 /// on-chain. A signed send is intentionally not implemented here.
+/// Validate the preview target before any network I/O: http/https
+/// endpoint with a host and NO embedded credentials (RPC URLs often
+/// carry API keys; credentials in the URL would leak into error
+/// messages and logs), and a well-formed contract address.
+pub fn validate_preview_target(
+    endpoint: &str,
+    contract: &str,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let url = reqwest::Url::parse(endpoint)
+        .map_err(|e| format!("invalid rpc endpoint: {e}"))?;
+    if url.scheme() != "http" && url.scheme() != "https" {
+        return Err(format!("rpc endpoint scheme must be http/https, got {}", url.scheme()).into());
+    }
+    if url.host_str().is_none() {
+        return Err("rpc endpoint has no host".into());
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("rpc endpoint must not embed credentials".into());
+    }
+    let hex = contract.strip_prefix("0x").unwrap_or("");
+    if hex.len() != 40 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err("contract address must be 0x + 40 hex characters".into());
+    }
+    Ok(())
+}
+
 async fn dispatch_preview(
     client: &reqwest::Client,
     endpoint: &str,
     contract: &str,
     att: &TelemetryAttestation,
+    timeout: std::time::Duration,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    validate_preview_target(endpoint, contract)?;
     let calldata = encode_attestation(att);
 
     let req = RpcReq {
@@ -176,13 +226,46 @@ async fn dispatch_preview(
         }, "latest"]),
     };
 
-    let resp = client.post(endpoint).json(&req).send().await?;
+    // without_url(): reqwest errors embed the request URL, and RPC
+    // URLs commonly contain API keys in path/query. Errors are
+    // logged by the pipeline; the key must not be.
+    let mut resp = client
+        .post(endpoint)
+        .timeout(timeout)
+        .json(&req)
+        .send()
+        .await
+        .map_err(|e| e.without_url())?;
     if !resp.status().is_success() {
         return Err(format!("rpc http {}", resp.status()).into());
     }
-    let body: serde_json::Value = resp.json().await?;
+    // Bounded body read: resp.json() would buffer without limit.
+    let mut body_bytes: Vec<u8> = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| e.without_url())? {
+        if body_bytes.len() + chunk.len() > MAX_RPC_RESPONSE_BYTES {
+            return Err(format!(
+                "rpc response exceeds {MAX_RPC_RESPONSE_BYTES} bytes"
+            )
+            .into());
+        }
+        body_bytes.extend_from_slice(&chunk);
+    }
+    let body: serde_json::Value = serde_json::from_slice(&body_bytes)?;
     if let Some(err) = body.get("error") {
-        return Err(format!("rpc error: {err}").into());
+        if !err.is_null() {
+            return Err(format!("rpc error: {err}").into());
+        }
+    }
+    // A 200 with no result ({} / proxy error page as JSON) is not a
+    // successful preview; eth_call returns a hex string result.
+    match body.get("result") {
+        Some(serde_json::Value::String(_)) => {}
+        _ => return Err("rpc response missing string result".into()),
+    }
+    if let Some(id) = body.get("id") {
+        if id.as_u64() != Some(1) {
+            return Err(format!("rpc response id mismatch: {id}").into());
+        }
     }
 
     tracing::info!(
@@ -203,7 +286,7 @@ pub async fn dispatch(
     contract: &str,
     att: &TelemetryAttestation,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    dispatch_preview(client, endpoint, contract, att).await
+    dispatch_preview(client, endpoint, contract, att, PREVIEW_TIMEOUT).await
 }
 
 #[cfg(test)]
@@ -212,7 +295,7 @@ mod tests {
 
     #[tokio::test]
     async fn pipeline_shuts_down_on_terminate() {
-        let bridge = StateBridgeSync::new("http://127.0.0.1:1", "0x0");
+        let bridge = StateBridgeSync::new("http://127.0.0.1:1", "0x0000000000000000000000000000000000000001");
         let (_tx, rx) = mpsc::channel::<TelemetryAttestation>(8);
         let handle = bridge.spawn_pipeline(rx);
 
@@ -225,7 +308,7 @@ mod tests {
 
     #[tokio::test]
     async fn pipeline_exits_when_sender_dropped() {
-        let bridge = StateBridgeSync::new("http://127.0.0.1:1", "0x0");
+        let bridge = StateBridgeSync::new("http://127.0.0.1:1", "0x0000000000000000000000000000000000000001");
         let (tx, rx) = mpsc::channel::<TelemetryAttestation>(8);
         let handle = bridge.spawn_pipeline(rx);
         drop(tx);
@@ -295,7 +378,13 @@ mod tests {
         let att = TelemetryAttestation::now("n", 1, 1.0);
         let res = tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            dispatch_preview(&client, &format!("http://{addr}"), "0x0", &att),
+            dispatch_preview(
+                &client,
+                &format!("http://{addr}"),
+                "0x0000000000000000000000000000000000000001",
+                &att,
+                std::time::Duration::from_millis(300),
+            ),
         )
         .await
         .expect("dispatch_preview hung past its client timeout");
@@ -317,5 +406,99 @@ mod tests {
             timestamp: 100,
         };
         assert_ne!(encode_attestation(&a), encode_attestation(&b));
+    }
+
+    const CONTRACT: &str = "0x0000000000000000000000000000000000000001";
+
+    #[test]
+    fn validate_preview_target_rejects_bad_targets() {
+        assert!(validate_preview_target("https://rpc.example.com", CONTRACT).is_ok());
+        assert!(validate_preview_target("file:///etc/passwd", CONTRACT).is_err());
+        // Assembled at runtime so this file contains no literal
+        // credential-shaped URL for secret scanners to flag.
+        let cred_url = format!("https://{}:{}@rpc.example.com", "user", "pass");
+        assert!(validate_preview_target(&cred_url, CONTRACT).is_err());
+        assert!(validate_preview_target("not a url", CONTRACT).is_err());
+        assert!(validate_preview_target("https://rpc.example.com", "0x0").is_err());
+        assert!(validate_preview_target("https://rpc.example.com", "zzzz").is_err());
+    }
+
+    /// One-shot local HTTP server returning `body` (test double for
+    /// the RPC endpoint; no external network).
+    async fn serve_once(body: Vec<u8>) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 8192];
+            let _ = sock.read(&mut buf).await;
+            let head = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = sock.write_all(head.as_bytes()).await;
+            let _ = sock.write_all(&body).await;
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn dispatch_preview_requires_real_result() {
+        let client = reqwest::Client::new();
+        let att = TelemetryAttestation::now("n", 1, 1.0);
+        // 200 + {} is not a successful preview.
+        let url = serve_once(b"{}".to_vec()).await;
+        assert!(dispatch_preview(&client, &url, CONTRACT, &att, PREVIEW_TIMEOUT)
+            .await
+            .is_err());
+        // Proper eth_call result passes.
+        let url = serve_once(
+            br#"{"jsonrpc":"2.0","id":1,"result":"0x"}"#.to_vec(),
+        )
+        .await;
+        assert!(dispatch_preview(&client, &url, CONTRACT, &att, PREVIEW_TIMEOUT)
+            .await
+            .is_ok());
+        // RPC error object fails.
+        let url = serve_once(
+            br#"{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"revert"}}"#
+                .to_vec(),
+        )
+        .await;
+        assert!(dispatch_preview(&client, &url, CONTRACT, &att, PREVIEW_TIMEOUT)
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn dispatch_preview_caps_response_body() {
+        let client = reqwest::Client::new();
+        let att = TelemetryAttestation::now("n", 1, 1.0);
+        let url = serve_once(vec![b'a'; MAX_RPC_RESPONSE_BYTES + 1]).await;
+        let res = dispatch_preview(&client, &url, CONTRACT, &att, PREVIEW_TIMEOUT).await;
+        assert!(res.is_err());
+    }
+
+    #[tokio::test]
+    async fn terminate_interrupts_in_flight_preview() {
+        // Silent endpoint + 10s preview timeout: terminate() must
+        // still stop the pipeline promptly.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (_sock, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+        });
+        let bridge = StateBridgeSync::new(format!("http://{addr}"), CONTRACT);
+        let (tx, rx) = mpsc::channel::<TelemetryAttestation>(8);
+        let handle = bridge.spawn_pipeline(rx);
+        tx.send(TelemetryAttestation::now("n", 1, 1.0)).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        bridge.terminate();
+        tokio::time::timeout(std::time::Duration::from_secs(3), handle)
+            .await
+            .expect("terminate() waited out the in-flight preview timeout")
+            .unwrap();
     }
 }

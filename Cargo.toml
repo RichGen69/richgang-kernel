@@ -13,21 +13,21 @@ tokio-util = "0.7"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 uuid = { version = "1", features = ["v4"] }
-chrono = "0.4"
-thiserror = "1"
+thiserror = "2"
 anyhow = "1"
 tracing = "0.1"
 tracing-subscriber = "0.3"
-# Bumped from the pasted 0.31 to the 0.32 line already available in this
-# environment; the rusqlite API used here (params, Connection) is unchanged.
-rusqlite = { version = "0.32", features = ["bundled"] }
+# rusqlite 0.44 (round-2 audit): libsqlite3-sys >= 0.39 clears
+# RUSTSEC-2026-0459; u64/usize SQL conversions were removed upstream,
+# so timestamps bind as explicit i64 (SQLite INTEGER range).
+rusqlite = { version = "0.44", features = ["bundled"] }
 # Bumped from the pasted 5 to the 6 line already available here; DashMap
 # API used here is unchanged.
 dashmap = "6"
 
 # Chain + wallet (canonical LiquidityEngine, alloy version)
-alloy = { version = "0.4", features = ["full", "signer-local", "provider-http", "contract"] }
-alloy-primitives = "0.8"
+alloy = { version = "1", features = ["signer-local", "provider-http", "contract"] }
+alloy-primitives = "1"
 
 # FIX (issue 4): these were used by the pasted code but missing from its
 # Cargo.toml. reqwest needs the "json" feature for `.json(&req)`.
@@ -41,8 +41,15 @@ reqwest = { version = "0.12", features = ["json"] }
 # pasted `use tikv_jemallocator::ffi::mallctl` cannot compile either.
 # The fixed allocator therefore calls mallctl through tikv-jemalloc-sys
 # directly (see src/allocator.rs).
-tikv-jemallocator = { version = "0.5", features = ["stats"] }
-tikv-jemalloc-sys = "0.5"
+tikv-jemallocator = { version = "0.5", features = ["stats"], optional = true }
+tikv-jemalloc-sys = { version = "0.5", optional = true }
+
+[features]
+# Default preserves historical behaviour (jemalloc global
+# allocator + live stats). --no-default-features links without
+# jemalloc; live_bytes() then returns NotEnabled, never a fake 0.
+default = ["jemalloc-global"]
+jemalloc-global = ["dep:tikv-jemallocator", "dep:tikv-jemalloc-sys"]
 
 [dev-dependencies]
 tokio-test = "0.4"

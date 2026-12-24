@@ -116,14 +116,85 @@ pub fn validate_seed_params(
         anyhow::ensure!(addr != Address::ZERO, "{name} must not be the zero address");
     }
     anyhow::ensure!(token != base, "token and base must differ");
+    // Every role must be a distinct contract/account: token==router
+    // or locker==token style mix-ups would send approvals/calls to
+    // the wrong contract.
+    let roles = [
+        ("owner", owner),
+        ("router", router),
+        ("locker", locker),
+        ("token", token),
+        ("base", base),
+    ];
+    for i in 0..roles.len() {
+        for j in (i + 1)..roles.len() {
+            anyhow::ensure!(
+                roles[i].1 != roles[j].1,
+                "{} and {} must be different addresses",
+                roles[i].0,
+                roles[j].0
+            );
+        }
+    }
     anyhow::ensure!(token_amount > U256::ZERO, "token_amount must be non-zero");
     anyhow::ensure!(base_amount > U256::ZERO, "base_amount must be non-zero");
     anyhow::ensure!(
         slippage_bps < 10_000,
         "slippage_bps must be < 10000 for seeding (10000 means a zero minimum)"
     );
+    // A tiny amount at high slippage floors the minimum to zero,
+    // which is the same no-protection state as 100% slippage.
+    anyhow::ensure!(
+        min_amount(token_amount, slippage_bps)? > U256::ZERO,
+        "token minimum after slippage is zero; amount too small or slippage too high"
+    );
+    anyhow::ensure!(
+        min_amount(base_amount, slippage_bps)? > U256::ZERO,
+        "base minimum after slippage is zero; amount too small or slippage too high"
+    );
     anyhow::ensure!(lock_seconds > 0, "lock_seconds must be non-zero");
     Ok(())
+}
+
+/// Approval amounts to send, in order, to reach exactly `need`.
+/// Empty if allowance already covers it. Some widely deployed
+/// tokens (USDT-style) revert on approve(non-zero) while a non-zero
+/// allowance exists, so a short-but-non-zero allowance must be
+/// reset to zero first.
+pub fn approval_plan(allowance: U256, need: U256) -> Vec<U256> {
+    if allowance >= need {
+        Vec::new()
+    } else if allowance == U256::ZERO {
+        vec![need]
+    } else {
+        vec![U256::ZERO, need]
+    }
+}
+
+/// addLiquidity deadline: now + 300s, checked. A pre-1970 or
+/// overflowing clock is an error, never a silently-past deadline
+/// (the old code mapped clock failure to 0, guaranteeing a revert
+/// after approvals had already been sent and paid for).
+pub fn checked_deadline(now_secs: u64) -> anyhow::Result<U256> {
+    now_secs
+        .checked_add(300)
+        .map(U256::from)
+        .ok_or_else(|| anyhow::anyhow!("deadline timestamp overflow"))
+}
+
+/// Locker unlock time: now + lock_seconds, checked. Saturating
+/// here (the old behaviour) could turn a huge lock_seconds into
+/// "locked until u64::MAX" instead of an explicit error.
+pub fn checked_unlock(now_secs: u64, lock_seconds: u64) -> anyhow::Result<U256> {
+    now_secs
+        .checked_add(lock_seconds)
+        .map(U256::from)
+        .ok_or_else(|| anyhow::anyhow!("unlock timestamp overflow: lock_seconds too large"))
+}
+
+fn unix_now() -> anyhow::Result<u64> {
+    crate::unix_now_secs()
+        .ok_or_else(|| anyhow::anyhow!("system clock is before the Unix epoch"))
 }
 
 /// Generic over the provider type. This is itself a fix: the pasted
@@ -175,59 +246,111 @@ where
             lock_seconds,
         )?;
 
-        let deadline = U256::from(u64::try_from(chrono::Utc::now().timestamp()).unwrap_or(0).saturating_add(300));
+        // Fail on a broken clock BEFORE sending any transaction.
+        let deadline = checked_deadline(unix_now()?)?;
+        // Validate the unlock arithmetic up front too, so an absurd
+        // lock_seconds cannot strand already-added liquidity.
+        checked_unlock(unix_now()?, lock_seconds)?;
         let owner = self.owner;
 
-        // 1) Approve EXACTLY what is needed, only if allowance is short.
-        //    The pasted alloy version approved U256::MAX — removed.
         let token_erc20 = IERC20::new(token, self.provider.clone());
         let base_erc20 = IERC20::new(base, self.provider.clone());
 
+        // 0) Balance pre-flight: approving amounts the owner does
+        // not hold only burns gas on a reverting addLiquidity.
         for (name, erc20, need) in [
             ("token", &token_erc20, token_amount),
             ("base", &base_erc20, base_amount),
         ] {
-            let allow = erc20.allowance(owner, self.router).call().await?._0;
-            if allow < need {
-                tracing::info!(%name, "approving router for exact amount");
-                let call = erc20.approve(self.router, need);
+            let balance = erc20.balanceOf(owner).call().await?;
+            anyhow::ensure!(
+                balance >= need,
+                "insufficient {name} balance: have {balance}, need {need}"
+            );
+        }
+
+        // 1) Approve EXACTLY what is needed, only if allowance is
+        // short (zero-reset first for USDT-style tokens). Every
+        // receipt's status is checked: get_receipt() returns a
+        // receipt for REVERTED transactions too, and proceeding on
+        // one would compound the failure.
+        for (name, erc20, need) in [
+            ("token", &token_erc20, token_amount),
+            ("base", &base_erc20, base_amount),
+        ] {
+            let allow = erc20.allowance(owner, self.router).call().await?;
+            for amount in approval_plan(allow, need) {
+                tracing::info!(%name, %amount, "approving router");
+                let call = erc20.approve(self.router, amount);
                 let pending = call.send().await?;
-                pending.get_receipt().await?;
+                let receipt = pending.get_receipt().await?;
+                anyhow::ensure!(receipt.status(), "{name} approve reverted");
             }
         }
 
-        // 2) addLiquidity
+        // 2) Record the pre-existing LP balance BEFORE adding.
+        // The lock must cover only the LP minted by this call;
+        // locking the owner's whole balance would also lock LP
+        // they held from before, for the full lock duration.
         let router = IUniswapV2Router02::new(self.router, self.provider.clone());
+        let factory_addr = router.factory().call().await?;
+        anyhow::ensure!(
+            factory_addr != Address::ZERO,
+            "router returned zero factory address"
+        );
+        let factory = IUniswapV2Factory::new(factory_addr, self.provider.clone());
+        let mut pair_addr = factory.getPair(token, base).call().await?;
+        let pre_lp_balance = if pair_addr == Address::ZERO {
+            U256::ZERO
+        } else {
+            IUniswapV2Pair::new(pair_addr, self.provider.clone())
+                .balanceOf(owner)
+                .call()
+                .await?
+        };
+
+        // 3) addLiquidity
         let min_token = min_amount(token_amount, slippage_bps)?;
         let min_base = min_amount(base_amount, slippage_bps)?;
-
         let call = router
             .addLiquidity(token, base, token_amount, base_amount, min_token, min_base, owner, deadline);
         let pending = call.send().await?;
         let receipt = pending.get_receipt().await?;
+        anyhow::ensure!(receipt.status(), "addLiquidity reverted");
         tracing::info!(block = ?receipt.block_number, "liquidity added");
 
-        // 3) Look up pair and read the ACTUAL LP balance — never simulated.
-        let factory_addr = router.factory().call().await?._0;
-        let factory = IUniswapV2Factory::new(factory_addr, self.provider.clone());
-        let pair_addr = factory.getPair(token, base).call().await?._0;
+        // 4) Actual LP minted by this call = post - pre, checked.
+        if pair_addr == Address::ZERO {
+            pair_addr = factory.getPair(token, base).call().await?;
+        }
         anyhow::ensure!(pair_addr != Address::ZERO, "pair not created");
-
         let pair = IUniswapV2Pair::new(pair_addr, self.provider.clone());
-        let lp_balance = pair.balanceOf(owner).call().await?._0;
-        anyhow::ensure!(lp_balance > U256::ZERO, "zero LP balance after add");
+        let post_lp_balance = pair.balanceOf(owner).call().await?;
+        let minted_lp = post_lp_balance
+            .checked_sub(pre_lp_balance)
+            .filter(|d| *d > U256::ZERO)
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "LP balance did not increase (pre {pre_lp_balance}, post {post_lp_balance}); refusing to lock"
+                )
+            })?;
 
-        // 4) Lock — caller-supplied referrer, not a hardcoded zero address.
+        // 5) Lock only the newly minted LP. Unlock is computed from
+        // lock time, not from before the earlier transactions.
+        // NOTE: feeInETH=false and no value is sent; a locker that
+        // requires a fee will revert, which the status check turns
+        // into an explicit error (liquidity stays unlocked in the
+        // owner's wallet, recoverable) rather than a false success.
         let locker = ILPTokenLocker::new(self.locker, self.provider.clone());
-        let unlock = U256::from(u64::try_from(chrono::Utc::now().timestamp()).unwrap_or(0).saturating_add(lock_seconds));
-
+        let unlock = checked_unlock(unix_now()?, lock_seconds)?;
         let call = locker
-            .lockLPToken(pair_addr, lp_balance, unlock, lock_referrer, false, "seed".into());
+            .lockLPToken(pair_addr, minted_lp, unlock, lock_referrer, false, "seed".into());
         let pending = call.send().await?;
         let receipt = pending.get_receipt().await?;
-        tracing::info!(block = ?receipt.block_number, lp = %lp_balance, "LP locked");
+        anyhow::ensure!(receipt.status(), "lockLPToken reverted");
+        tracing::info!(block = ?receipt.block_number, lp = %minted_lp, "LP locked");
 
-        Ok(lp_balance)
+        Ok(minted_lp)
     }
 }
 
@@ -267,8 +390,10 @@ mod tests {
         let c = Address::from([3u8; 20]);
         let d = Address::from([4u8; 20]);
         let e = Address::from([5u8; 20]);
+        // Amounts are 10_000, not 1: at amount 1 the slippage
+        // minimum floors to zero and validation now rejects it.
         let ok = |slip, lock| {
-            validate_seed_params(a, b, c, d, e, U256::from(1), U256::from(1), slip, lock)
+            validate_seed_params(a, b, c, d, e, U256::from(10_000), U256::from(10_000), slip, lock)
         };
         assert!(ok(100, 86_400).is_ok());
         assert!(ok(10_000, 86_400).is_err(), "100% slippage = zero minimum");
@@ -279,6 +404,42 @@ mod tests {
         .is_err());
         assert!(validate_seed_params(a, b, c, d, d, U256::from(1), U256::from(1), 100, 1).is_err());
         assert!(validate_seed_params(a, b, c, d, e, U256::ZERO, U256::from(1), 100, 1).is_err());
+    }
+
+    #[test]
+    fn approval_plan_resets_nonzero_allowance_first() {
+        // USDT-style tokens revert on approve(non-zero) over a
+        // non-zero allowance; the plan must go through zero.
+        assert_eq!(approval_plan(U256::from(100), U256::from(50)), Vec::<U256>::new());
+        assert_eq!(approval_plan(U256::ZERO, U256::from(50)), vec![U256::from(50)]);
+        assert_eq!(
+            approval_plan(U256::from(10), U256::from(50)),
+            vec![U256::ZERO, U256::from(50)]
+        );
+    }
+
+    #[test]
+    fn checked_timestamps_reject_overflow() {
+        assert_eq!(checked_deadline(1_000).unwrap(), U256::from(1_300));
+        assert!(checked_deadline(u64::MAX).is_err());
+        assert_eq!(checked_unlock(1_000, 86_400).unwrap(), U256::from(87_400));
+        assert!(checked_unlock(1_000, u64::MAX).is_err());
+    }
+
+    #[test]
+    fn validate_seed_params_rejects_role_collisions_and_zero_minimum() {
+        let a = Address::from([1u8; 20]);
+        let b = Address::from([2u8; 20]);
+        let c = Address::from([3u8; 20]);
+        let d = Address::from([4u8; 20]);
+        let e = Address::from([5u8; 20]);
+        // token == router
+        assert!(validate_seed_params(a, b, c, b, e, U256::from(100), U256::from(100), 100, 1).is_err());
+        // owner == locker
+        assert!(validate_seed_params(a, b, a, d, e, U256::from(100), U256::from(100), 100, 1).is_err());
+        // tiny amount + 99.99% slippage floors minimum to zero
+        assert!(validate_seed_params(a, b, c, d, e, U256::from(1), U256::from(100), 9_999, 1).is_err());
+        assert!(validate_seed_params(a, b, c, d, e, U256::from(100), U256::from(100), 100, 1).is_ok());
     }
 
     #[test]
